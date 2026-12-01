@@ -265,6 +265,7 @@ async function sendMt20Ascii(device, ascii) {
       method: 'POST',
       headers: { Authorization: authHeader(), 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ deviceId: traccarDeviceId, type: 'custom', attributes: { data: hex } }),
+      signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) return { ok: false, error: `traccar_${res.status}` };
     return { ok: true, ascii, hex };
@@ -311,6 +312,7 @@ async function sendPowerSaveOnPark(device) {
       method: 'POST',
       headers: { Authorization: authHeader(), 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ deviceId: traccarDeviceId, type: 'custom', attributes: { data: hex } }),
+      signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) return { ok: false, error: `traccar_${res.status}` };
     return { ok: true, ascii, hex };
@@ -347,6 +349,7 @@ async function sendRestoreStarter(device) {
       method: 'POST',
       headers: { Authorization: authHeader(), 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ deviceId: traccarDeviceId, type: 'custom', attributes: { data: hex } }),
+      signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) return { ok: false, error: `traccar_${res.status}` };
     return { ok: true, ascii, hex };
@@ -417,7 +420,10 @@ function traccarDevicePayload(device) {
 }
 
 async function traccarGet(path) {
-  const response = await fetch(`${baseUrl()}${path}`, { headers: { Authorization: authHeader(), Accept: 'application/json' } });
+  const response = await fetch(`${baseUrl()}${path}`, {
+    headers: { Authorization: authHeader(), Accept: 'application/json' },
+    signal: AbortSignal.timeout(20000),
+  });
   if (!response.ok) throw new Error(`Traccar ${path} failed with ${response.status}`);
   return response.json();
 }
@@ -795,6 +801,13 @@ Deno.serve(async (req) => {
     return Response.json({ ok: true, provider_key: PROVIDER_KEY, updated, auto_linked: autoLinked, created_from_traccar: createdFromTraccar, retired_missing_from_traccar: retiredMissing, status_only_updated: statusOnlyUpdated, power_save_auto_sent: powerSaveAutoSent, starter_restore_sent: starterRestoreSent, skipped_count: skipped.length, skipped, retention_days: retentionDays(), retention_deleted });
   } catch (error) {
     await recordFailure(base44, error.message);
-    return Response.json({ ok: false, error: error.message, warning: 'Location update delayed. Last known locations remain available.' }, { status: 500 });
+    // A Traccar outage is a provider condition, not a code fault: report it as a
+    // degraded (successful) run so the 5-minute schedule keeps retrying instead of
+    // being auto-paused after five consecutive failed runs.
+    const connectivity = /fetch failed|timed out|timeout|network|Traccar \/api\/.* failed with 5\d\d/i.test(String(error?.message || ''));
+    return Response.json(
+      { ok: false, degraded: true, error: error.message, warning: 'Location update delayed. Last known locations remain available.' },
+      { status: connectivity ? 200 : 500 },
+    );
   }
 });
