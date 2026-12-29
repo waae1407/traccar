@@ -98,6 +98,47 @@ async function moovetraxKillSwitch(deviceId, enable) {
   return { ok: res.ok, response: text };
 }
 
+// MT20 relay power-save (019). The payment kill path turns power-save OFF before the
+// kill so the relay stays energized. A restore must turn it back ON, otherwise the
+// parked relay drains the vehicle battery for the length of the extension.
+async function rearmRelayPowerSave(base44, device, context) {
+  if (!device || device.provider_key !== 'traccar_noran_mt20' || !device.traccar_device_id) {
+    return { ok: false, skipped: 'unsupported_device' };
+  }
+  const heartbeatAgeMs = Date.now() - new Date(device.last_heartbeat_received_at || 0).getTime();
+  if (heartbeatAgeMs > 10000) return { ok: false, skipped: 'heartbeat_stale', heartbeat_age_ms: heartbeatAgeMs };
+
+  const now = new Date();
+  const hhmmss = [now.getUTCHours(), now.getUTCMinutes(), now.getUTCSeconds()].map((n) => String(n).padStart(2, '0')).join('');
+  const deviceId = String(device.unique_id).replace(/[^a-zA-Z0-9_:-]/g, '').slice(0, 80);
+  const ascii = `*KW,${deviceId},019,${hhmmss},0#`;
+  const sData = new TextEncoder().encode(ascii);
+  if (sData.length > 50) return { ok: false, error: 'sData exceeds 50 bytes' };
+  const padded = new Uint8Array(50);
+  padded.set(sData);
+  const hex = Array.from(padded).map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+  const packet = `0D0A2A4B570044000200` + `741E649C` + `5B9A` + hex + `0D0A`;
+
+  try {
+    const baseUrl = String(Deno.env.get('TRACCAR_BASE_URL') || '').replace(/\/+$/, '');
+    const username = Deno.env.get('TRACCAR_USERNAME');
+    const password = Deno.env.get('TRACCAR_PASSWORD');
+    if (!baseUrl || !username || !password) throw new Error('Traccar credentials not configured');
+    const res = await fetch(`${baseUrl}/api/commands/send`, {
+      method: 'POST',
+      headers: { Authorization: 'Basic ' + btoa(`${username}:${password}`), 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ deviceId: Number(device.traccar_device_id), type: 'custom', attributes: { data: packet } }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`Traccar rejected 019 (${res.status}): ${text.slice(0, 160)}`);
+    return { ok: true, ascii };
+  } catch (e) {
+    console.error(`[ExtendWindow] power-save re-arm failed on ${device.unique_id} (${context}):`, e.message);
+    return { ok: false, error: e.message };
+  }
+}
+
 // Send SMS via Twilio
 async function sendSMS(to, message) {
   const accountSid = Deno.env.get("TWILIO_ACCOUNT_SID");
@@ -268,18 +309,75 @@ Deno.serve(async (req) => {
       }
 
       case "extend_recovery_window": {
-        const hours = Number(extend_hours || amount || 2);
-        if (!hours || hours <= 0) {
+        const requestedHours = extend_hours ?? amount;
+        const hours = requestedHours === undefined || requestedHours === null || requestedHours === "" ? 24 : Number(requestedHours);
+        if (!Number.isFinite(hours) || hours <= 0) {
           return Response.json({ error: "extend_hours must be a positive number" }, { status: 400 });
         }
         const currentBase = booking.starter_disable_scheduled_at ? new Date(booking.starter_disable_scheduled_at) : new Date();
         const extendedAt = new Date(Math.max(currentBase.getTime(), Date.now()) + hours * 60 * 60 * 1000);
 
+        // Cancel any kill still queued for this booking so it cannot land mid-window.
+        const openCommands = await base44.asServiceRole.entities.TelematicsCommand.filter({
+          booking_id: booking_request_id,
+          command_type: "disable_starter",
+        }, "-created_date", 50).catch(() => []);
+        const queuedKills = openCommands.filter((c) => ["queued", "pending", "parked_pending_stop", "sending", "retrying"].includes(c.queue_status));
+        for (const cmd of queuedKills) {
+          await base44.asServiceRole.entities.TelematicsCommand.update(cmd.id, {
+            queue_status: "cancelled",
+            status: "cancelled",
+            confirmation_status: "failed",
+            failure_reason: "Cancelled — admin granted a payment extension",
+            failed_at: new Date().toISOString(),
+          }).catch((e) => console.error("[ExtendWindow] queued kill cancel failed:", e.message));
+        }
+
+        // The kill already landed on the device, so moving the deadline alone would
+        // leave the customer unable to drive. Restore the starter as part of the extension.
+        const wasEnforced = booking.starter_disabled === true || booking.moovetrax_kill_active === true || booking.booking_status === "suspended";
+        const devices = booking.vehicle_id
+          ? await base44.asServiceRole.entities.TelematicsDevice.filter({ vehicle_id: booking.vehicle_id }).catch(() => [])
+          : [];
+        const device = devices.find((d) => d.lifecycle_status !== "retired" && d.production_commands_enabled === true) || devices[0] || null;
+
+        let restoreOk = true;
+        let restoreError: string | null = null;
+        let powerSaveOk: boolean | null = null;
+        if (wasEnforced && device) {
+          try {
+            const res = await base44.asServiceRole.functions.invoke("sendTelematicsCommand", {
+              telematics_device_id: device.id,
+              unique_id: device.unique_id,
+              vehicle_id: booking.vehicle_id,
+              booking_id: booking_request_id,
+              command_type: "restore_starter",
+              service_context: "payment_enforcement",
+              source: "adminPaymentAction",
+              confirm_starter_command: true,
+              reason: `Payment extension granted (${hours}h) — restoring starter access`,
+            });
+            const data = res?.data || {};
+            restoreOk = data.ok !== false && !data.error;
+            restoreError = restoreOk ? null : (data.error || "Restore command did not confirm");
+          } catch (e) {
+            restoreOk = false;
+            restoreError = e?.response?.data?.error || e.message;
+          }
+          if (restoreOk) {
+            const powerSave = await rearmRelayPowerSave(base44, device, `payment_extension_${hours}h`);
+            powerSaveOk = powerSave.ok;
+          }
+        } else if (wasEnforced && !device) {
+          restoreOk = false;
+          restoreError = "No telematics device linked to this vehicle";
+        }
+
         await base44.asServiceRole.entities.BookingRequest.update(booking_request_id, {
           booking_status: "payment_due",
           starter_disable_scheduled_at: extendedAt.toISOString(),
-          starter_disabled: false,
-          moovetrax_kill_active: false,
+          suspended_at: null,
+          ...(restoreOk ? { starter_disabled: false, moovetrax_kill_active: false } : {}),
         });
 
         // DELEGATE TO CENTRAL ROUTER
@@ -287,13 +385,28 @@ Deno.serve(async (req) => {
           event_type: 'payment_recovery_extended',
           severity: 'warning',
           category: 'payments',
-          title: "Payment recovery window extended",
-          message: `Your payment recovery window for ${booking.vehicle_name} has been extended. Please resolve payment before ${extendedAt.toLocaleString()}.`,
+          title: "Payment extension granted",
+          message: `Your payment window for ${booking.vehicle_name} has been extended by ${hours} hours.${restoreOk ? " Vehicle access remains open." : ""} Please resolve payment before ${extendedAt.toLocaleString()}. If payment is not received, vehicle access will be restricted again automatically.`,
           booking_id: booking_request_id,
           customer_id: booking.user_id,
           action_url: '/my-bookings',
           metadata: { extended_hours: hours, new_deadline: extendedAt.toISOString() },
         }).catch(() => {});
+
+        if (booking.host_id) {
+          await base44.asServiceRole.functions.invoke('routePlatformNotification', {
+            event_type: 'host_payment_window_extended',
+            severity: 'info',
+            category: 'payments',
+            title: `Payment extension granted — ${booking.customer_full_name || booking.user_email}`,
+            message: `Admin granted ${booking.customer_full_name || "the customer"} a ${hours}-hour payment extension on ${booking.vehicle_name}. Access stays open until ${extendedAt.toLocaleString()}. Enforcement reapplies automatically if payment is not received.`,
+            booking_id: booking_request_id,
+            host_id: booking.host_id,
+            vehicle_id: booking.vehicle_id || '',
+            action_url: '/host/payments',
+            metadata: { extended_hours: hours, new_deadline: extendedAt.toISOString() },
+          }).catch(() => {});
+        }
 
         await logEvent(base44, user.email, {
           event_type: 'payment.recovery_window_extended',
@@ -301,11 +414,20 @@ Deno.serve(async (req) => {
           booking_id: booking_request_id,
           vehicle_id: booking.vehicle_id || '',
           host_id: booking.host_id || '',
-          summary: `Admin extended payment recovery window by ${hours} hour(s) for booking ${booking_request_id}`,
-          metadata: { reason, extend_hours: hours, starter_disable_scheduled_at: extendedAt.toISOString() },
+          summary: `Admin extended payment recovery window by ${hours} hour(s) for booking ${booking_request_id}${restoreOk ? ' — starter restore sent' : ` — starter restore FAILED: ${restoreError}`}`,
+          metadata: { reason, extend_hours: hours, starter_disable_scheduled_at: extendedAt.toISOString(), restore_ok: restoreOk, restore_error: restoreError, power_save_rearmed: powerSaveOk, queued_kills_cancelled: queuedKills.length },
+          event_status: restoreOk ? 'success' : 'error',
         });
 
-        return Response.json({ ok: true, action: "recovery_window_extended", starter_disable_scheduled_at: extendedAt.toISOString() });
+        return Response.json({
+          ok: true,
+          action: "recovery_window_extended",
+          starter_disable_scheduled_at: extendedAt.toISOString(),
+          restore_ok: restoreOk,
+          restore_error: restoreError,
+          power_save_rearmed: powerSaveOk,
+          queued_kills_cancelled: queuedKills.length,
+        });
       }
 
       case "reinstate": {

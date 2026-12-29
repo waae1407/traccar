@@ -430,7 +430,7 @@ Deno.serve(async (req) => {
     if (!user && installerInstallTest) user = { id: 'installer-workflow', email: body.installer_email || 'installer-workflow@uridehub.com', role: 'installer' };
     if (!user) {
       const serviceCommand = COMMAND_ALIASES[body.command_type || body.command] || (body.command_type || body.command);
-      if (body.service_context === 'payment_enforcement' && ['processGracePeriod', 'stripe_webhook'].includes(body.source) && body.booking_id && STARTER_COMMANDS.includes(serviceCommand)) {
+      if (body.service_context === 'payment_enforcement' && ['processGracePeriod', 'stripe_webhook', 'adminPaymentAction'].includes(body.source) && body.booking_id && STARTER_COMMANDS.includes(serviceCommand)) {
         user = { id: 'payment-enforcement', email: 'automation@uridehub.com', role: 'admin' };
       }
       if (body.service_context === 'lock_state_enforcement' && body.source === 'enforceLockStarterSync' && STARTER_COMMANDS.includes(serviceCommand)) {
